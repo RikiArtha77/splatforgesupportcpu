@@ -12,8 +12,8 @@ workspace/
 runtime/
 *.log
 
-# Third-party binaries and tools (too large for GitHub)
-tools/
+# Gaussian Splatting is cloned by setup.bat
+tools/gaussian/
 
 # Editor settings (machine-specific paths)
 .vscode/
