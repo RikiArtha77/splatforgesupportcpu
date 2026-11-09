@@ -1,0 +1,22 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Build output
+build/
+dist/
+
+# Local runtime data
+workspace/
+runtime/
+*.log
+
+# Third-party binaries and tools (too large for GitHub)
+tools/
+
+# Editor settings (machine-specific paths)
+.vscode/
+
+# Secrets
+.env
