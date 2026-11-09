@@ -1,14 +1,71 @@
+import copy
 import math
+import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from PyQt6.QtCore import Qt, QTimer, QPointF, pyqtSignal
 from PyQt6.QtGui import QImage, QPainter, QColor
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QApplication, QWidget
 
 
-# render at reduced resolution while dragging if a frame takes longer
-SLOW_FRAME_SECONDS = 1 / 25
+# Fraction of the Gaussians drawn while the camera moves. Half of them
+# (the larger half) look nearly the same; a quarter is the emergency level.
+START_MOVING_DETAIL = 0.5
+MIN_MOVING_DETAIL = 0.25
+
+# Frame time / budget within this band is left alone, so the resolution
+# does not visibly pump up and down.
+BUDGET_TOO_SLOW = 0.8
+BUDGET_TOO_FAST = 1.25
+# Doubling the detail costs far more than a small resolution step.
+BUDGET_ROOM_FOR_DETAIL = 1.6
+# Resolution falls at once but rises slowly: a cheap frame (object briefly
+# out of view) says little about the next one.
+MAX_PIXEL_GROWTH = 1.1
+
+
+class _Job(NamedTuple):
+    camera: object
+    width: int
+    height: int
+    detail: float
+    moving: bool
+    generation: int
+
+
+class _RenderWorker:
+    """Renders one job at a time so the GUI thread never waits for a frame."""
+
+    def __init__(self, render):
+        self._render = render
+        self._job = None
+        self._stopping = False
+        self._wake = threading.Condition()
+        self._thread = threading.Thread(target=self._run, name="SplatPreview", daemon=True)
+        self._thread.start()
+
+    def submit(self, job):
+        with self._wake:
+            self._job = job
+            self._wake.notify()
+
+    def stop(self):
+        with self._wake:
+            self._stopping = True
+            self._wake.notify()
+        self._thread.join(timeout=3)
+
+    def _run(self):
+        while True:
+            with self._wake:
+                while self._job is None and not self._stopping:
+                    self._wake.wait()
+                if self._stopping:
+                    return
+                job, self._job = self._job, None
+            self._render(job)
 
 
 class SplatViewer(QWidget):
@@ -20,6 +77,8 @@ class SplatViewer(QWidget):
     """
 
     message_signal = pyqtSignal(str)
+    _frame_ready = pyqtSignal(object, object, float)
+    _frame_failed = pyqtSignal(object, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -31,17 +90,20 @@ class SplatViewer(QWidget):
 
         self._last_mouse = None
         self._interacting = False
-        self._render_scale = 1.0
-        self._frame_time = 0.0
+        self._moving_pixels = 0
+        self._moving_detail = START_MOVING_DETAIL
+
+        self._worker = None
+        self._running = None     # the job the worker has, at most one
+        self._dirty = False      # the view changed while a job was running
+        self._generation = 0     # frames of a previously loaded model are dropped
+
+        self._frame_ready.connect(self._on_frame)
+        self._frame_failed.connect(self._on_failed)
 
         self.setMinimumSize(320, 240)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(False)
-
-        # coalesce many input events into one render
-        self._render_timer = QTimer(self)
-        self._render_timer.setSingleShot(True)
-        self._render_timer.timeout.connect(self._render)
 
         # full resolution frame once the user stops moving
         self._settle_timer = QTimer(self)
@@ -55,6 +117,7 @@ class SplatViewer(QWidget):
 
         self.placeholder = "Loading 3D preview..."
         self.image = None
+        self._generation += 1
         self.update()
         self.repaint()
 
@@ -62,9 +125,14 @@ class SplatViewer(QWidget):
             if self.renderer is None:
                 from app.viewer.splat_renderer import SplatRenderer
                 self.renderer = SplatRenderer()
+                self._worker = _RenderWorker(self._render_job)
+                QApplication.instance().aboutToQuit.connect(self._worker.stop)
 
+            self.renderer.cancel()
             self.renderer.load(ply_path)
             self.camera = self.renderer.default_camera()
+            self._moving_pixels = self.renderer.motion_budget.start_pixels
+            self._moving_detail = START_MOVING_DETAIL
 
         except Exception as e:
             self.camera = None
@@ -90,41 +158,105 @@ class SplatViewer(QWidget):
             self.request_render()
 
     def request_render(self):
-        if not self._render_timer.isActive():
-            self._render_timer.start(0)
-
-    # =========================
-    # RENDERING
-    # =========================
-    def _render(self):
 
         if not self.camera:
             return
 
-        scale = self._render_scale if self._interacting else 1.0
-        limit = self.renderer.pixel_limit(self._interacting)
-        if limit:
-            scale = min(scale, math.sqrt(limit / max(self.width() * self.height(), 1)))
+        # Rendering only when the worker is free keeps input from piling up
+        # and means each frame starts from the newest camera.
+        if self._running is not None:
+            self._dirty = True
+            return
 
-        width = max(int(self.width() * scale), 16)
-        height = max(int(self.height() * scale), 16)
+        area = max(self.width() * self.height(), 1)
+
+        if self._interacting:
+            pixels, detail = self._moving_pixels, self._moving_detail
+        else:
+            pixels, detail = self.renderer.still_pixels or area, 1.0
+
+        scale = math.sqrt(min(pixels, area) / area)
+
+        self._running = _Job(
+            camera=copy.copy(self.camera),
+            width=max(int(self.width() * scale), 16),
+            height=max(int(self.height() * scale), 16),
+            detail=detail,
+            moving=self._interacting,
+            generation=self._generation,
+        )
+        self._worker.submit(self._running)
+
+    # =========================
+    # RENDERING
+    # =========================
+    def _render_job(self, job):
+        # runs on the worker thread: only signals may touch the widget
+
+        from app.viewer.splat_renderer import RenderCancelled
 
         start = time.perf_counter()
 
         try:
-            pixels = self.renderer.render(self.camera, width, height)
+            pixels = self.renderer.render(job.camera, job.width, job.height, job.detail)
+        except RenderCancelled:
+            pixels = None
         except Exception as e:
-            self.camera = None
-            self.placeholder = f"Render failed:\n{e}"
-            self.update()
+            self._frame_failed.emit(job, str(e))
             return
 
-        self._frame_time = time.perf_counter() - start
+        self._frame_ready.emit(job, pixels, time.perf_counter() - start)
 
-        # QImage does not own the numpy buffer, keep a reference
-        self._pixels = pixels
-        self.image = QImage(pixels.data, width, height, width * 3, QImage.Format.Format_RGB888)
-        self.update()
+    def _on_frame(self, job, pixels, seconds):
+
+        self._running = None
+
+        if pixels is not None and job.generation == self._generation:
+            if job.moving:
+                self._adapt_motion_quality(seconds)
+
+            # QImage does not own the numpy buffer, keep a reference
+            self._pixels = pixels
+            self.image = QImage(pixels.data, job.width, job.height, job.width * 3, QImage.Format.Format_RGB888)
+            self.update()
+
+        if self._dirty:
+            self._dirty = False
+            self.request_render()
+
+    def _on_failed(self, job, message):
+
+        self._running = None
+        self._dirty = False
+
+        if job.generation == self._generation:
+            self.camera = None
+            self.placeholder = f"Render failed:\n{message}"
+            self.update()
+
+    def _adapt_motion_quality(self, seconds):
+        """Steers resolution first, then Gaussian detail, toward the frame budget."""
+
+        budget = self.renderer.motion_budget
+        headroom = budget.frame_seconds / max(seconds, 1e-3)
+
+        area = max(self.width() * self.height(), 1)
+        ceiling = max(min(area, budget.max_pixels or area), budget.min_pixels)
+
+        if headroom < BUDGET_TOO_SLOW:
+            if self._moving_pixels > budget.min_pixels:
+                self._moving_pixels = max(self._moving_pixels * headroom ** 0.7, budget.min_pixels)
+            else:
+                self._moving_detail = max(self._moving_detail / 2, MIN_MOVING_DETAIL)
+
+        elif headroom > BUDGET_TOO_FAST:
+            if self._moving_detail < START_MOVING_DETAIL:
+                if headroom > BUDGET_ROOM_FOR_DETAIL:
+                    self._moving_detail *= 2
+            elif self._moving_pixels < ceiling:
+                self._moving_pixels = min(self._moving_pixels * min(headroom ** 0.7, MAX_PIXEL_GROWTH), ceiling)
+            elif self._moving_detail < 1.0 and headroom > BUDGET_ROOM_FOR_DETAIL:
+                self._moving_detail = min(self._moving_detail * 2, 1.0)
 
     def _settle(self):
         self._interacting = False
@@ -132,8 +264,8 @@ class SplatViewer(QWidget):
 
     def _interaction(self):
         self._interacting = True
-        if self._frame_time > SLOW_FRAME_SECONDS:
-            self._render_scale = max(0.35, min(1.0, math.sqrt(SLOW_FRAME_SECONDS / self._frame_time)))
+        if self._running is not None and not self._running.moving:
+            self.renderer.cancel()
         self.request_render()
         self._settle_timer.start(200)
 
@@ -153,7 +285,7 @@ class SplatViewer(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.request_render()
+        self._interaction()
 
     # =========================
     # INPUT

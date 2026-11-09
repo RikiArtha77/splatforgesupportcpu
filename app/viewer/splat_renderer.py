@@ -2,7 +2,9 @@ import importlib.util
 import json
 import math
 import sys
+import threading
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import numpy as np
 
@@ -10,10 +12,25 @@ from core.compute import cuda_extensions_installed
 from core.config import GAUSSIAN_PATH
 
 
+class MotionBudget(NamedTuple):
+    """What one frame may cost while the camera is moving."""
+
+    frame_seconds: float
+    min_pixels: int
+    start_pixels: int
+    max_pixels: Optional[int]  # None = up to the full widget
+
+
+GPU_MOTION = MotionBudget(1 / 30, 120_000, 400_000, None)
+CPU_MOTION = MotionBudget(1 / 10, 20_000, 40_000, 50_000)
+
 # The CPU preview cannot afford what a GPU can: fewer Gaussians, fewer pixels.
 CPU_MAX_GAUSSIANS = 150_000
 CPU_STILL_PIXELS = 300_000
-CPU_MOVING_PIXELS = 50_000
+
+
+class RenderCancelled(Exception):
+    pass
 
 
 class OrbitCamera:
@@ -97,6 +114,20 @@ def _load_cpu_rasterizer():
     return module
 
 
+def _cancellable(rasterizer_class, cancelled):
+    # A full CPU frame takes over a second. _alpha runs between fragment
+    # batches, so a frame nobody wants any more can stop part way through.
+    class CancellableRasterizer(rasterizer_class):
+
+        @staticmethod
+        def _alpha(*args):
+            if cancelled.is_set():
+                raise RenderCancelled()
+            return rasterizer_class._alpha(*args)
+
+    return CancellableRasterizer
+
+
 class SplatRenderer:
     """Loads a trained 3DGS point_cloud.ply and renders it on the GPU or, without one, the CPU."""
 
@@ -104,19 +135,31 @@ class SplatRenderer:
         # torch / CUDA load lazily so the window opens instantly
         import torch
 
+        self._lock = threading.Lock()   # render() runs off the GUI thread
+        self._cancelled = threading.Event()
+
         if torch.cuda.is_available() and cuda_extensions_installed():
             import diff_gaussian_rasterization as rasterizer
             self.device = "cuda"
+            self.Rasterizer = rasterizer.GaussianRasterizer
+            self.motion_budget = GPU_MOTION
+            self.still_pixels = None
         else:
             rasterizer = _load_cpu_rasterizer()
             self.device = "cpu"
+            self.Rasterizer = _cancellable(rasterizer.GaussianRasterizer, self._cancelled)
+            self.motion_budget = CPU_MOTION
+            self.still_pixels = CPU_STILL_PIXELS
 
         self.torch = torch
         self.Settings = rasterizer.GaussianRasterizationSettings
-        self.Rasterizer = rasterizer.GaussianRasterizer
         self.background = [0.0, 0.0, 0.0]
         self.count = 0
         self.ply_path = None
+
+    def cancel(self):
+        """Asks the frame in progress to stop; only the CPU rasterizer can."""
+        self._cancelled.set()
 
     # =========================
     # LOAD
@@ -159,24 +202,34 @@ class SplatRenderer:
 
         self.count = len(xyz)
 
+        sorted_scale = np.sort(scale, axis=1)
+        area = sorted_scale[:, 2] + sorted_scale[:, 1]
+
         if self.device == "cpu" and len(xyz) > CPU_MAX_GAUSSIANS:
             # keep the Gaussians that cover the most: opacity x largest area
-            sorted_scale = np.sort(scale, axis=1)
-            coverage = opacity[:, 0] + 2 * (sorted_scale[:, 2] + sorted_scale[:, 1])
+            coverage = opacity[:, 0] + 2 * area
             keep = np.argpartition(-coverage, CPU_MAX_GAUSSIANS)[:CPU_MAX_GAUSSIANS]
-            xyz, opacity, scale, rotation, shs = (
-                xyz[keep], opacity[keep], scale[keep], rotation[keep], shs[keep]
+            xyz, opacity, scale, rotation, shs, area = (
+                xyz[keep], opacity[keep], scale[keep], rotation[keep], shs[keep], area[keep]
             )
+
+        # Largest first, so any prefix is a usable level of detail: dropping
+        # the smallest Gaussians hardly shows, unlike dropping random ones.
+        order = np.argsort(-area)
+        xyz, opacity, scale, rotation, shs = (
+            xyz[order], opacity[order], scale[order], rotation[order], shs[order]
+        )
 
         tensor = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
 
-        # same activations as GaussianModel
-        self.xyz = tensor(xyz)
-        self.opacity = torch.sigmoid(tensor(opacity))
-        self.scales = torch.exp(tensor(scale))
-        self.rotations = torch.nn.functional.normalize(tensor(rotation))
-        self.shs = tensor(shs)
-        self.means2d = torch.zeros_like(self.xyz)
+        with self._lock:
+            # same activations as GaussianModel
+            self.xyz = tensor(xyz)
+            self.opacity = torch.sigmoid(tensor(opacity))
+            self.scales = torch.exp(tensor(scale))
+            self.rotations = torch.nn.functional.normalize(tensor(rotation))
+            self.shs = tensor(shs)
+            self.means2d = torch.zeros_like(self.xyz)
 
         self.ply_path = Path(ply_path)
 
@@ -239,49 +292,56 @@ class SplatRenderer:
     # =========================
     # RENDER
     # =========================
-    def pixel_limit(self, moving):
-        """Largest frame worth rendering, None when there is no limit."""
-        if self.device == "cuda":
-            return None
-        return CPU_MOVING_PIXELS if moving else CPU_STILL_PIXELS
-
-    def render(self, camera, width, height):
-        """Returns an (height, width, 3) uint8 RGB image."""
+    def render(self, camera, width, height, detail=1.0):
+        """
+        Returns an (height, width, 3) uint8 RGB image, drawing the largest
+        `detail` fraction of the Gaussians. Raises RenderCancelled if
+        cancel() stops it. Safe to call from a worker thread.
+        """
 
         torch = self.torch
 
         tan_y = math.tan(camera.fov_y / 2)
         tan_x = tan_y * width / height
 
-        world_view = torch.tensor(camera.world_to_camera().T, dtype=torch.float32, device=self.device)
-        projection = torch.tensor(_projection(tan_x, tan_y).T, dtype=torch.float32, device=self.device)
-        full_projection = world_view @ projection
-        campos = torch.tensor(camera.position, dtype=torch.float32, device=self.device)
+        world_view = camera.world_to_camera().T.astype(np.float32)
+        projection = _projection(tan_x, tan_y).T.astype(np.float32)
+
+        # One upload: on Windows every separate trip to the GPU costs milliseconds
+        uniforms = torch.from_numpy(np.concatenate([
+            world_view.ravel(),
+            (world_view @ projection).ravel(),
+            camera.position.astype(np.float32),
+            np.asarray(self.background, dtype=np.float32),
+        ])).to(self.device)
 
         settings = self.Settings(
             image_height=height,
             image_width=width,
             tanfovx=tan_x,
             tanfovy=tan_y,
-            bg=torch.tensor(self.background, dtype=torch.float32, device=self.device),
+            bg=uniforms[35:38],
             scale_modifier=1.0,
-            viewmatrix=world_view,
-            projmatrix=full_projection,
+            viewmatrix=uniforms[:16].view(4, 4),
+            projmatrix=uniforms[16:32].view(4, 4),
             sh_degree=self.sh_degree,
-            campos=campos,
+            campos=uniforms[32:35],
             prefiltered=False,
             debug=False,
             antialiasing=False,
         )
 
-        with torch.no_grad():
+        self._cancelled.clear()
+
+        with self._lock, torch.no_grad():
+            count = max(int(self.xyz.shape[0] * detail), 1)
             result = self.Rasterizer(raster_settings=settings)(
-                means3D=self.xyz,
-                means2D=self.means2d,
-                opacities=self.opacity,
-                shs=self.shs,
-                scales=self.scales,
-                rotations=self.rotations,
+                means3D=self.xyz[:count],
+                means2D=self.means2d[:count],
+                opacities=self.opacity[:count],
+                shs=self.shs[:count],
+                scales=self.scales[:count],
+                rotations=self.rotations[:count],
             )
             image = result[0] if isinstance(result, tuple) else result
             image = (image.clamp(0, 1) * 255).byte().permute(1, 2, 0).contiguous()
