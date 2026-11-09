@@ -29,6 +29,7 @@ from core.config import APP_NAME, PROJECTS_DIR
 from core.version import APP_VERSION
 from app.catalog_page import CatalogPage
 from app.update_dialog import UpdateDialog
+from app.viewer.preview_quality import PreviewQualitySelector
 from app.viewer.splat_viewer import SplatViewer
 from app.workers.pipeline_worker import PipelineWorker
 from app.workers.update_worker import UpdateCheckWorker
@@ -225,8 +226,17 @@ class MainWindow(QWidget):
         self.logs.setMaximumBlockCount(20000)
         self.logs.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
 
+        preview_options = QHBoxLayout()
+        preview_options.addStretch()
+        preview_options.addWidget(PreviewQualitySelector())
+
+        self.preview_tab = QWidget()
+        preview_layout = QVBoxLayout(self.preview_tab)
+        preview_layout.addLayout(preview_options)
+        preview_layout.addWidget(self.viewer, stretch=1)
+
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.viewer, "3D Preview")
+        self.tabs.addTab(self.preview_tab, "3D Preview")
         self.tabs.addTab(self.logs, "Log")
 
         # =========================
@@ -557,7 +567,7 @@ class MainWindow(QWidget):
     # ====================================
     def show_result(self, ply_path):
 
-        self.tabs.setCurrentWidget(self.viewer)
+        self.tabs.setCurrentWidget(self.preview_tab)
 
         try:
             self.viewer.load_ply(ply_path)

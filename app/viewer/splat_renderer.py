@@ -4,7 +4,6 @@ import math
 import sys
 import threading
 from pathlib import Path
-from typing import NamedTuple, Optional
 
 import numpy as np
 
@@ -12,21 +11,8 @@ from core.compute import cuda_extensions_installed
 from core.config import GAUSSIAN_PATH
 
 
-class MotionBudget(NamedTuple):
-    """What one frame may cost while the camera is moving."""
-
-    frame_seconds: float
-    min_pixels: int
-    start_pixels: int
-    max_pixels: Optional[int]  # None = up to the full widget
-
-
-GPU_MOTION = MotionBudget(1 / 30, 120_000, 400_000, None)
-CPU_MOTION = MotionBudget(1 / 10, 20_000, 40_000, 50_000)
-
-# The CPU preview cannot afford what a GPU can: fewer Gaussians, fewer pixels.
+# The CPU preview cannot afford as many Gaussians as a GPU can.
 CPU_MAX_GAUSSIANS = 150_000
-CPU_STILL_PIXELS = 300_000
 
 
 class RenderCancelled(Exception):
@@ -142,14 +128,10 @@ class SplatRenderer:
             import diff_gaussian_rasterization as rasterizer
             self.device = "cuda"
             self.Rasterizer = rasterizer.GaussianRasterizer
-            self.motion_budget = GPU_MOTION
-            self.still_pixels = None
         else:
             rasterizer = _load_cpu_rasterizer()
             self.device = "cpu"
             self.Rasterizer = _cancellable(rasterizer.GaussianRasterizer, self._cancelled)
-            self.motion_budget = CPU_MOTION
-            self.still_pixels = CPU_STILL_PIXELS
 
         self.torch = torch
         self.Settings = rasterizer.GaussianRasterizationSettings

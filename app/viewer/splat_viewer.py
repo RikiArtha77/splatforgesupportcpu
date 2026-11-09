@@ -9,11 +9,8 @@ from PyQt6.QtCore import Qt, QTimer, QPointF, pyqtSignal
 from PyQt6.QtGui import QImage, QPainter, QColor
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from app.viewer.preview_quality import preview_quality_setting
 
-# Fraction of the Gaussians drawn while the camera moves. Half of them
-# (the larger half) look nearly the same; a quarter is the emergency level.
-START_MOVING_DETAIL = 0.5
-MIN_MOVING_DETAIL = 0.25
 
 # Frame time / budget within this band is left alone, so the resolution
 # does not visibly pump up and down.
@@ -91,7 +88,11 @@ class SplatViewer(QWidget):
         self._last_mouse = None
         self._interacting = False
         self._moving_pixels = 0
-        self._moving_detail = START_MOVING_DETAIL
+        self._moving_detail = 1.0
+
+        setting = preview_quality_setting()
+        self._quality = setting.current
+        setting.changed.connect(self._on_quality_changed)
 
         self._worker = None
         self._running = None     # the job the worker has, at most one
@@ -131,8 +132,7 @@ class SplatViewer(QWidget):
             self.renderer.cancel()
             self.renderer.load(ply_path)
             self.camera = self.renderer.default_camera()
-            self._moving_pixels = self.renderer.motion_budget.start_pixels
-            self._moving_detail = START_MOVING_DETAIL
+            self._reset_motion_quality()
 
         except Exception as e:
             self.camera = None
@@ -173,7 +173,7 @@ class SplatViewer(QWidget):
         if self._interacting:
             pixels, detail = self._moving_pixels, self._moving_detail
         else:
-            pixels, detail = self.renderer.still_pixels or area, 1.0
+            pixels, detail = self._profile().still_pixels or area, 1.0
 
         scale = math.sqrt(min(pixels, area) / area)
 
@@ -237,26 +237,47 @@ class SplatViewer(QWidget):
     def _adapt_motion_quality(self, seconds):
         """Steers resolution first, then Gaussian detail, toward the frame budget."""
 
-        budget = self.renderer.motion_budget
-        headroom = budget.frame_seconds / max(seconds, 1e-3)
+        profile = self._profile()
+        headroom = profile.frame_seconds / max(seconds, 1e-3)
 
         area = max(self.width() * self.height(), 1)
-        ceiling = max(min(area, budget.max_pixels or area), budget.min_pixels)
+        ceiling = max(min(area, profile.max_pixels or area), profile.min_pixels)
 
         if headroom < BUDGET_TOO_SLOW:
-            if self._moving_pixels > budget.min_pixels:
-                self._moving_pixels = max(self._moving_pixels * headroom ** 0.7, budget.min_pixels)
+            if self._moving_pixels > profile.min_pixels:
+                self._moving_pixels = max(self._moving_pixels * headroom ** 0.7, profile.min_pixels)
             else:
-                self._moving_detail = max(self._moving_detail / 2, MIN_MOVING_DETAIL)
+                self._moving_detail = max(self._moving_detail / 2, profile.min_detail)
 
         elif headroom > BUDGET_TOO_FAST:
-            if self._moving_detail < START_MOVING_DETAIL:
+            if self._moving_detail < profile.start_detail:
                 if headroom > BUDGET_ROOM_FOR_DETAIL:
-                    self._moving_detail *= 2
+                    self._moving_detail = min(self._moving_detail * 2, profile.start_detail)
             elif self._moving_pixels < ceiling:
                 self._moving_pixels = min(self._moving_pixels * min(headroom ** 0.7, MAX_PIXEL_GROWTH), ceiling)
             elif self._moving_detail < 1.0 and headroom > BUDGET_ROOM_FOR_DETAIL:
                 self._moving_detail = min(self._moving_detail * 2, 1.0)
+
+    def _profile(self):
+        return self._quality.profile(self.renderer.device)
+
+    def _reset_motion_quality(self):
+        profile = self._profile()
+        self._moving_pixels = profile.start_pixels
+        self._moving_detail = profile.start_detail
+
+    def _on_quality_changed(self, quality):
+
+        self._quality = quality
+
+        if not self.camera:
+            return
+
+        self._reset_motion_quality()
+
+        if self._running is not None and not self._running.moving:
+            self.renderer.cancel()
+        self.request_render()
 
     def _settle(self):
         self._interacting = False

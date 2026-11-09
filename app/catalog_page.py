@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from app.viewer.preview_quality import PreviewQualitySelector
 from app.viewer.splat_viewer import SplatViewer
 from core.catalog import CatalogError, load_catalog
 
@@ -74,6 +75,16 @@ QPushButton#secondary {
     border-radius: 7px; padding: 9px 14px; font-weight: bold;
 }
 QPushButton#secondary:hover { background: #efdfcf; }
+
+#catalogSurface QComboBox {
+    background: #fffdf9; color: #7c3d22; border: 1px solid #c9a98f;
+    border-radius: 7px; padding: 8px 12px; font-weight: bold;
+}
+#catalogSurface QComboBox::drop-down { border: none; background: transparent; width: 24px; }
+#catalogSurface QComboBox QAbstractItemView {
+    background: #fffdf9; color: #3a322b;
+    selection-background-color: #efdfcf; selection-color: #3a322b;
+}
 """
 
 
@@ -456,6 +467,7 @@ class CatalogPage(QWidget):
         toolbar.addWidget(make_button("← Kembali", "secondary", self._back_to_detail))
         toolbar.addWidget(self.model_title)
         toolbar.addStretch()
+        toolbar.addWidget(PreviewQualitySelector(arrow_color="#7c3d22"))
         toolbar.addWidget(make_button("Reset Tampilan", "secondary", self.viewer.reset_view))
         toolbar.addWidget(make_button("Ganti Latar", "secondary", self.viewer.toggle_background))
 
