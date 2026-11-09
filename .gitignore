@@ -12,8 +12,13 @@ workspace/
 runtime/
 *.log
 
-# Gaussian Splatting is cloned by setup.bat
-tools/gaussian/
+# Gaussian Splatting: keep the patched source (CPU mode needs it),
+# skip demo assets, the viewer and compiled output
+tools/gaussian/assets/
+tools/gaussian/SIBR_viewers/
+tools/gaussian/**/*.pyd
+tools/gaussian/**/*.obj
+tools/gaussian/**/*.egg-info/
 
 # Editor settings (machine-specific paths)
 .vscode/
