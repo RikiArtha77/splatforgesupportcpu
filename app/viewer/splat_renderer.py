@@ -9,6 +9,7 @@ import numpy as np
 
 from core.compute import cuda_extensions_installed
 from core.config import GAUSSIAN_PATH
+from core.object_isolation import is_object_ply, load_object_info
 
 
 # The CPU preview cannot afford as many Gaussians as a GPU can.
@@ -49,6 +50,20 @@ class OrbitCamera:
     def reset(self):
         target, self.distance, self.yaw, self.pitch = self._initial
         self.target = target.copy()
+
+    def apply_similarity(self, scale, rotation, translation):
+        """
+        The scene moved by x' = scale * rotation @ x + translation (COLMAP
+        re-normalises its reconstruction while mapping): move the camera
+        with it so the picture on screen stays the same.
+        """
+        move = lambda p: scale * rotation @ p + translation
+        self.target = move(self.target)
+        self.distance *= scale
+        self.up, self.e1, self.e2 = rotation @ self.up, rotation @ self.e1, rotation @ self.e2
+
+        target, distance, yaw, pitch = self._initial
+        self._initial = (move(target), distance * scale, yaw, pitch)
 
     @property
     def position(self):
@@ -138,6 +153,7 @@ class SplatRenderer:
         self.background = [0.0, 0.0, 0.0]
         self.count = 0
         self.ply_path = None
+        self.cameras_json = None
 
     def cancel(self):
         """Asks the frame in progress to stop; only the CPU rasterizer can."""
@@ -146,7 +162,12 @@ class SplatRenderer:
     # =========================
     # LOAD
     # =========================
-    def load(self, ply_path):
+    def load(self, ply_path, cameras_json=None):
+        """
+        Safe to call from a background thread while frames render: the
+        new model replaces the old one in a single step under the lock.
+        cameras_json overrides the training cameras used for the default view.
+        """
         from plyfile import PlyData
 
         torch = self.torch
@@ -165,8 +186,8 @@ class SplatRenderer:
         scale = stack("scale_")
         rotation = stack("rot")
 
-        self._xyz_numpy = xyz
-        self._opacity_numpy = 1 / (1 + np.exp(-opacity[:, 0]))
+        xyz_numpy = xyz
+        opacity_numpy = 1 / (1 + np.exp(-opacity[:, 0]))
         features_dc = stack("f_dc_")                  # (N, 3)
         features_rest = (
             stack("f_rest_") if any(n.startswith("f_rest_") for n in names)
@@ -174,7 +195,7 @@ class SplatRenderer:
         )
 
         coefficients = features_rest.shape[1] // 3 + 1
-        self.sh_degree = int(round(math.sqrt(coefficients))) - 1
+        sh_degree = int(round(math.sqrt(coefficients))) - 1
 
         # ply stores SH channel-major (3, K); rasterizer wants (K, 3)
         shs = np.concatenate([
@@ -182,7 +203,7 @@ class SplatRenderer:
             features_rest.reshape(len(xyz), 3, coefficients - 1).transpose(0, 2, 1),
         ], axis=1)
 
-        self.count = len(xyz)
+        count = len(xyz)
 
         sorted_scale = np.sort(scale, axis=1)
         area = sorted_scale[:, 2] + sorted_scale[:, 1]
@@ -204,16 +225,29 @@ class SplatRenderer:
 
         tensor = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
 
-        with self._lock:
-            # same activations as GaussianModel
-            self.xyz = tensor(xyz)
-            self.opacity = torch.sigmoid(tensor(opacity))
-            self.scales = torch.exp(tensor(scale))
-            self.rotations = torch.nn.functional.normalize(tensor(rotation))
-            self.shs = tensor(shs)
-            self.means2d = torch.zeros_like(self.xyz)
+        # uploaded before taking the lock, so a frame in progress is not held up;
+        # same activations as GaussianModel
+        with torch.no_grad():
+            xyz_tensor = tensor(xyz)
+            opacity_tensor = torch.sigmoid(tensor(opacity))
+            scales_tensor = torch.exp(tensor(scale))
+            rotations_tensor = torch.nn.functional.normalize(tensor(rotation))
+            shs_tensor = tensor(shs)
+            means2d_tensor = torch.zeros_like(xyz_tensor)
 
-        self.ply_path = Path(ply_path)
+        with self._lock:
+            self._xyz_numpy = xyz_numpy
+            self._opacity_numpy = opacity_numpy
+            self.sh_degree = sh_degree
+            self.count = count
+            self.ply_path = Path(ply_path)
+            self.cameras_json = Path(cameras_json) if cameras_json else None
+            self.xyz = xyz_tensor
+            self.opacity = opacity_tensor
+            self.scales = scales_tensor
+            self.rotations = rotations_tensor
+            self.shs = shs_tensor
+            self.means2d = means2d_tensor
 
     # =========================
     # DEFAULT VIEW
@@ -225,6 +259,11 @@ class SplatRenderer:
         """
 
         cameras = self._load_training_cameras()
+
+        info = load_object_info(self.ply_path) if self.ply_path and is_object_ply(self.ply_path) else None
+        if info is not None:
+            return self._object_camera(info, cameras)
+
         points = self._xyz_numpy[self._opacity_numpy > 0.5]
         if len(points) < 100:
             points = self._xyz_numpy
@@ -255,12 +294,37 @@ class SplatRenderer:
         extent = np.percentile(np.linalg.norm(points - center, axis=1), 90)
         return OrbitCamera(center, [0, -1, 0], center + np.array([0, 0, -3 * extent]), math.radians(60))
 
+    def _object_camera(self, info, cameras):
+        """
+        Turntable around an isolated object: orbit about its center with the
+        ground normal as up, starting from the first video frame's direction
+        and far enough back to frame the whole object.
+        """
+
+        center, up, radius = info["center"], info["up"], max(info["radius"], 1e-3)
+
+        if cameras:
+            first = cameras[0]
+            fov_y = 2 * math.atan(first["height"] / (2 * first["fy"]))
+            direction = np.asarray(first["position"], dtype=np.float64) - center
+        else:
+            fov_y = math.radians(50)
+            direction = up + _any_perpendicular(up)
+
+        direction = _normalize(direction)
+        if np.linalg.norm(direction) < 1e-6:
+            direction = _any_perpendicular(up)
+
+        distance = radius / math.sin(fov_y / 2) * 1.15
+
+        return OrbitCamera(center, up, center + direction * distance, fov_y)
+
     def _load_training_cameras(self):
         if self.ply_path is None:
             return []
 
         # .../output/point_cloud/iteration_N/point_cloud.ply
-        cameras_json = self.ply_path.parent.parent.parent / "cameras.json"
+        cameras_json = self.cameras_json or self.ply_path.parent.parent.parent / "cameras.json"
         if not cameras_json.exists():
             return []
 
@@ -297,25 +361,26 @@ class SplatRenderer:
             np.asarray(self.background, dtype=np.float32),
         ])).to(self.device)
 
-        settings = self.Settings(
-            image_height=height,
-            image_width=width,
-            tanfovx=tan_x,
-            tanfovy=tan_y,
-            bg=uniforms[35:38],
-            scale_modifier=1.0,
-            viewmatrix=uniforms[:16].view(4, 4),
-            projmatrix=uniforms[16:32].view(4, 4),
-            sh_degree=self.sh_degree,
-            campos=uniforms[32:35],
-            prefiltered=False,
-            debug=False,
-            antialiasing=False,
-        )
-
         self._cancelled.clear()
 
         with self._lock, torch.no_grad():
+            # built inside the lock: sh_degree must belong to the same model as shs
+            settings = self.Settings(
+                image_height=height,
+                image_width=width,
+                tanfovx=tan_x,
+                tanfovy=tan_y,
+                bg=uniforms[35:38],
+                scale_modifier=1.0,
+                viewmatrix=uniforms[:16].view(4, 4),
+                projmatrix=uniforms[16:32].view(4, 4),
+                sh_degree=self.sh_degree,
+                campos=uniforms[32:35],
+                prefiltered=False,
+                debug=False,
+                antialiasing=False,
+            )
+
             count = max(int(self.xyz.shape[0] * detail), 1)
             result = self.Rasterizer(raster_settings=settings)(
                 means3D=self.xyz[:count],

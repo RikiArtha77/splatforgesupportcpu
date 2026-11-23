@@ -3,13 +3,24 @@ import re
 import sys
 from pathlib import Path
 
+from core.compute import training_schedule
 from core.config import GAUSSIAN_PATH, IS_FROZEN, WORKER_EXE_NAME
+from core.live_preview import (
+    TRAINING_MAX_GAUSSIANS,
+    PreviewUpdate,
+    format_count,
+    preview_dir,
+    training_interval,
+)
 from core.project import find_latest_ply
 from services.process import PipelineError
 
 
 TQDM_PATTERN = re.compile(r"Training progress:.*?(\d+)/(\d+)")
 LOSS_PATTERN = re.compile(r"Loss=([\d.]+)")
+# printed by utils/preview_utils.py: iteration, written, total, path; train.py's
+# safe_state appends a " [dd/mm hh:mm:ss]" timestamp to every line
+PREVIEW_PATTERN = re.compile(r"\[PREVIEW\] (\d+) (\d+) (\d+) (.+?\.ply)")
 
 
 class GaussianService:
@@ -54,7 +65,14 @@ class GaussianService:
             "--save_iterations", *[str(i) for i in save_iterations],
             # no network viewer socket (port 6009) needed inside the app
             "--disable_viewer",
+            *training_schedule(iterations),
         ]
+
+        if mode.device == "cuda":
+            # one quick PSNR check at the end (logged) instead of 7000/30000
+            command += ["--test_iterations", str(iterations)]
+        else:
+            command += ["--test_iterations", "-1"]
 
         if mode.max_train_image_side:
             command += ["--max_image_side", str(mode.max_train_image_side)]
@@ -64,6 +82,13 @@ class GaussianService:
 
         if resume_checkpoint:
             command += ["--start_checkpoint", str(resume_checkpoint)]
+
+        if report.live_preview:
+            command += [
+                "--preview_dir", preview_dir(project) / "training",
+                "--preview_interval", str(training_interval(mode.device)),
+                "--preview_max_gaussians", str(TRAINING_MAX_GAUSSIANS),
+            ]
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
@@ -75,6 +100,19 @@ class GaussianService:
             env["CUDA_VISIBLE_DEVICES"] = "-1"
 
         for line in self.runner.run(command, "Gaussian training", cwd=GAUSSIAN_PATH, env=env):
+
+            preview = PREVIEW_PATTERN.search(line)
+            if preview:
+                iteration, total = int(preview.group(1)), int(preview.group(3))
+                report.preview(PreviewUpdate(
+                    kind="gaussians",
+                    title="Training Gaussian",
+                    detail=f"iterasi {format_count(iteration)}/{format_count(iterations)} · "
+                           f"{format_count(total)} Gaussian",
+                    path=Path(preview.group(4).strip()),
+                    cameras_json=Path(project.output_dir) / "cameras.json",
+                ))
+                continue
 
             match = TQDM_PATTERN.search(line)
 

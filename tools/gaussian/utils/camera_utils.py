@@ -14,11 +14,20 @@ import numpy as np
 from utils.graphics_utils import fov2focal
 from PIL import Image
 import cv2
+import os
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 WARNED = False
 
-def loadCam(args, id, cam_info, resolution_scale, is_nerf_synthetic, is_test_dataset):
-    image = Image.open(cam_info.image_path)
+def _read_image(path):
+    image = Image.open(path)
+    image.load()  # decode now; PIL releases the GIL so threads overlap
+    return image
+
+def loadCam(args, id, cam_info, resolution_scale, is_nerf_synthetic, is_test_dataset, image=None):
+    if image is None:
+        image = _read_image(cam_info.image_path)
 
     if cam_info.depth_path != "":
         try:
@@ -71,8 +80,19 @@ def loadCam(args, id, cam_info, resolution_scale, is_nerf_synthetic, is_test_dat
 def cameraList_from_camInfos(cam_infos, resolution_scale, args, is_nerf_synthetic, is_test_dataset):
     camera_list = []
 
-    for id, c in enumerate(cam_infos):
-        camera_list.append(loadCam(args, id, c, resolution_scale, is_nerf_synthetic, is_test_dataset))
+    # SplatForge3D: decode the frames in parallel, build cameras in order.
+    # A small window keeps only a few decoded images alive at a time.
+    workers = min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque()
+        next_index = 0
+        for id, c in enumerate(cam_infos):
+            while next_index < len(cam_infos) and len(pending) < workers * 2:
+                pending.append(pool.submit(_read_image, cam_infos[next_index].image_path))
+                next_index += 1
+            image = pending.popleft().result()
+            camera_list.append(loadCam(args, id, c, resolution_scale, is_nerf_synthetic, is_test_dataset, image))
+            image.close()
 
     return camera_list
 

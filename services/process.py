@@ -56,7 +56,12 @@ class ProcessRunner:
 
         # Without this every console tool flashes a terminal window
         # when launched from the windowed (no console) build.
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        # Below-normal priority: FFmpeg, COLMAP and training still use every
+        # idle core, but Windows serves the app window, the browser etc.
+        # first, so the computer stays usable while a video is processed.
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
 
         try:
             process = subprocess.Popen(

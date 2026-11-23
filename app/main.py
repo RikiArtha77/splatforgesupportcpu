@@ -10,6 +10,7 @@ for _name in ("stdout", "stderr"):
 import ctypes
 
 from PyQt6.QtWidgets import QApplication
+from app import theme
 from app.window import MainWindow
 from core.config import APP_MUTEX
 
@@ -22,6 +23,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("SplatForge3D")
+    theme.apply_app_font(app)
 
     window = MainWindow()
     window.show()

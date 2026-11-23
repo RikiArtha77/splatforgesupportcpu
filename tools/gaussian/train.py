@@ -55,7 +55,7 @@ class WallClockEvent:
     def elapsed_time(self, end_event):
         return (end_event.time - self.time) * 1000
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
+def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, preview=None):
 
     if not SPARSE_ADAM_AVAILABLE and opt.optimizer_type == "sparse_adam":
         sys.exit(f"Trying to use sparse adam but it is not installed, please install the correct rasterizer using pip install [3dgs_accel].")
@@ -105,8 +105,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         gaussians.update_learning_rate(iteration)
 
-        # Every 1000 its we increase the levels of SH up to a maximum degree
-        if iteration % 1000 == 0:
+        # Every sh_increase_interval its (1000 by default) we increase the levels of SH up to a maximum degree
+        if iteration % opt.sh_increase_interval == 0:
             gaussians.oneupSHdegree()
 
         # Pick a random Camera
@@ -175,6 +175,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
+            # SplatForge3D: live preview snapshot for the app
+            if preview is not None and iteration < opt.iterations and (iteration == first_iter or preview.due()):
+                preview.save(gaussians, iteration)
+
             # Densification
             if iteration < opt.densify_until_iter:
                 # Keep track of max radii in image-space for pruning
@@ -203,6 +207,40 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+
+def choose_data_device(dataset, budget=0.35):
+    """
+    SplatForge3D: keep the training images on the GPU only when they fit
+    comfortably next to the Gaussians. Otherwise they stay in (pinned) system
+    RAM and one image is copied per iteration, which costs far less than the
+    driver paging VRAM out once the card is full.
+    """
+    if USE_CPU or dataset.data_device != "cuda" or not torch.cuda.is_available():
+        return
+
+    from PIL import Image
+
+    folder = os.path.join(dataset.source_path, dataset.images)
+    try:
+        names = [n for n in os.listdir(folder) if n.lower().endswith((".png", ".jpg", ".jpeg"))]
+        if not names:
+            return
+        with Image.open(os.path.join(folder, names[0])) as first:
+            w, h = first.size
+    except OSError:
+        return
+
+    side = max(w, h)
+    limit = dataset.max_image_side if dataset.max_image_side > 0 else 1600
+    if side > limit:
+        w, h = w * limit / side, h * limit / side
+
+    needed = len(names) * w * h * 3  # uint8 RGB
+    total = torch.cuda.get_device_properties(0).total_memory
+    if needed > total * budget:
+        dataset.data_device = "cpu"
+        print(f"[ INFO ] {len(names)} images need {needed / 1024**3:.1f} GB, "
+              f"keeping them in system RAM (VRAM {total / 1024**3:.1f} GB)")
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -282,6 +320,10 @@ if __name__ == "__main__":
     parser.add_argument('--disable_viewer', action='store_true', default=False)
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default = None)
+    # SplatForge3D: write light Gaussian snapshots for the app's live preview
+    parser.add_argument("--preview_dir", type=str, default=None)
+    parser.add_argument("--preview_interval", type=float, default=4.0)
+    parser.add_argument("--preview_max_gaussians", type=int, default=400_000)
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
     
@@ -294,7 +336,15 @@ if __name__ == "__main__":
     if not args.disable_viewer:
         network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from)
+    preview = None
+    if args.preview_dir:
+        from utils.preview_utils import TrainingPreview
+        preview = TrainingPreview(args.preview_dir, args.preview_interval, args.preview_max_gaussians)
+
+    dataset = lp.extract(args)
+    choose_data_device(dataset)
+
+    training(dataset, op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from, preview)
 
     # All done
     print("\nTraining complete.")

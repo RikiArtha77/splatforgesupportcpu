@@ -5,8 +5,10 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from PyQt6.QtCore import Qt, QTimer, QPointF, pyqtSignal
-from PyQt6.QtGui import QImage, QPainter, QColor
+from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, pyqtSignal
+from PyQt6.QtGui import (
+    QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QRegion,
+)
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from app.viewer.preview_quality import preview_quality_setting
@@ -21,6 +23,8 @@ BUDGET_ROOM_FOR_DETAIL = 1.6
 # Resolution falls at once but rises slowly: a cheap frame (object briefly
 # out of view) says little about the next one.
 MAX_PIXEL_GROWTH = 1.1
+
+CONTROLS_HINT = "Kiri: putar  ·  Kanan: geser  ·  Scroll: zoom  ·  R: reset  ·  B: latar"
 
 
 class _Job(NamedTuple):
@@ -76,6 +80,7 @@ class SplatViewer(QWidget):
     message_signal = pyqtSignal(str)
     _frame_ready = pyqtSignal(object, object, float)
     _frame_failed = pyqtSignal(object, str)
+    _live_loaded = pyqtSignal(int, str, object)     # token, error ("" = ok), callback
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -83,7 +88,16 @@ class SplatViewer(QWidget):
         self.renderer = None
         self.camera = None
         self.image = None
-        self.placeholder = "No 3D result loaded yet.\nRun the pipeline or open a .ply file."
+        # first line is drawn as the title, the rest as the explanation
+        self.placeholder = "Belum ada hasil 3D\nJalankan proses atau buka file .ply untuk melihatnya di sini."
+        self._corner_radius = 0
+
+        # live preview while the pipeline runs
+        self._backdrop = None       # QImage behind the placeholder (video frames)
+        self._live_badge = None     # "LIVE" label text, None = hidden
+        self._live_token = 0        # bumped to drop live loads that are no longer wanted
+        self._load_lock = threading.Lock()
+        self._live_loaded.connect(self._on_live_loaded)
 
         self._last_mouse = None
         self._interacting = False
@@ -114,29 +128,111 @@ class SplatViewer(QWidget):
     # =========================
     # PUBLIC
     # =========================
+    def _ensure_renderer(self):
+        if self.renderer is None:
+            from app.viewer.splat_renderer import SplatRenderer
+            self.renderer = SplatRenderer()
+            self._worker = _RenderWorker(self._render_job)
+            QApplication.instance().aboutToQuit.connect(self._worker.stop)
+
+    def has_model(self):
+        return self.camera is not None
+
+    def clear(self, placeholder):
+        """Back to the placeholder (first line = title, rest = explanation)."""
+        self._live_token += 1
+        self.camera = None
+        self.image = None
+        self._backdrop = None
+        self._generation += 1
+        self.placeholder = placeholder
+        self.update()
+
+    def show_backdrop(self, image, placeholder):
+        """Picture (e.g. extracted video frames) behind the placeholder text."""
+        self._backdrop = image
+        self.placeholder = placeholder
+        self.update()
+
+    def set_live_badge(self, text):
+        self._live_badge = text
+        self.update()
+
+    def stop_live(self):
+        """Live loads still in flight are dropped."""
+        self._live_token += 1
+
+    def load_ply_live(self, ply_path, cameras_json, done, transform=None):
+        """
+        Loads a pipeline snapshot on a background thread. The camera the user
+        is looking through is kept; only the very first model picks a view.
+        transform = (scale, rotation, translation) when the new model's
+        coordinates moved relative to the shown one, "reset" to pick a fresh
+        default view. done(ok, error) is called on the GUI thread.
+        """
+
+        self._ensure_renderer()
+        token = self._live_token
+
+        def work():
+            error = ""
+            with self._load_lock:
+                if token != self._live_token:
+                    error = "cancelled"
+                else:
+                    try:
+                        self.renderer.load(ply_path, cameras_json)
+                    except Exception as e:
+                        error = str(e) or type(e).__name__
+            self._live_loaded.emit(token, error, (done, transform))
+
+        threading.Thread(target=work, name="SplatLiveLoad", daemon=True).start()
+
+    def _on_live_loaded(self, token, error, callback):
+
+        done, transform = callback
+
+        ok = not error and token == self._live_token
+        if token != self._live_token:
+            error = "cancelled"
+
+        if ok:
+            if transform == "reset":
+                self.camera = None
+            elif transform is not None and self.camera is not None:
+                self.camera.apply_similarity(*transform)
+
+            if self.camera is None:
+                self.camera = self.renderer.default_camera()
+                self._reset_motion_quality()
+                self._backdrop = None
+            self.request_render()
+
+        done(ok, error)
+
     def load_ply(self, ply_path):
 
-        self.placeholder = "Loading 3D preview..."
+        # a live snapshot still loading must not replace this model
+        self._live_token += 1
+
+        self.placeholder = "Memuat preview 3D...\nSebentar, Gaussian sedang dimuat."
         self.image = None
+        self._backdrop = None
         self._generation += 1
         self.update()
         self.repaint()
 
         try:
-            if self.renderer is None:
-                from app.viewer.splat_renderer import SplatRenderer
-                self.renderer = SplatRenderer()
-                self._worker = _RenderWorker(self._render_job)
-                QApplication.instance().aboutToQuit.connect(self._worker.stop)
-
+            self._ensure_renderer()
             self.renderer.cancel()
-            self.renderer.load(ply_path)
+            with self._load_lock:
+                self.renderer.load(ply_path)
             self.camera = self.renderer.default_camera()
             self._reset_motion_quality()
 
         except Exception as e:
             self.camera = None
-            self.placeholder = f"Could not load 3D preview:\n{e}"
+            self.placeholder = f"Preview 3D gagal dimuat\n{e}"
             self.update()
             raise
 
@@ -231,7 +327,7 @@ class SplatViewer(QWidget):
 
         if job.generation == self._generation:
             self.camera = None
-            self.placeholder = f"Render failed:\n{message}"
+            self.placeholder = f"Render gagal\n{message}"
             self.update()
 
     def _adapt_motion_quality(self, seconds):
@@ -290,22 +386,162 @@ class SplatViewer(QWidget):
         self.request_render()
         self._settle_timer.start(200)
 
+    def set_corner_radius(self, radius):
+        """Rounds the corners (the parent frame draws the matching border)."""
+        self._corner_radius = radius
+        self._update_mask()
+
+    def _update_mask(self):
+        if not self._corner_radius:
+            self.clearMask()
+            return
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), self._corner_radius, self._corner_radius)
+        self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
     def paintEvent(self, event):
 
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         if self.image is not None and self.camera is not None:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawImage(self.rect(), self.image)
+            self._draw_controls_hint(painter)
         else:
-            painter.fillRect(self.rect(), QColor(24, 24, 28))
-            painter.setPen(QColor(190, 190, 190))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.placeholder)
+            self._draw_placeholder(painter)
+
+        if self._live_badge:
+            self._draw_live_badge(painter)
 
         painter.end()
 
+    def _draw_live_badge(self, painter):
+
+        font = QFont(self.font())
+        font.setPointSizeF(max(font.pointSizeF() - 0.5, 7))
+        font.setBold(True)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+
+        label = "LIVE"
+        text = self._live_badge
+        height = metrics.height() + 12
+        label_width = metrics.horizontalAdvance(label)
+
+        font.setBold(False)
+        detail_metrics = QFontMetrics(font)
+        available = max(self.width() - 28 - label_width - 54, 60)
+        text = detail_metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(available))
+        width = 30 + label_width + 12 + detail_metrics.horizontalAdvance(text) + 14
+
+        pill = QRectF(14, 14, width, height)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 16, 14, 190))
+        painter.drawRoundedRect(pill, height / 2, height / 2)
+
+        painter.setBrush(QColor("#e5534b"))
+        painter.drawEllipse(QPointF(pill.left() + 15, pill.center().y()), 4, 4)
+
+        painter.setPen(QColor("#ffffff"))
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(QRectF(pill.left() + 26, pill.top(), label_width + 4, height),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor("#d8cdbf"))
+        painter.drawText(QRectF(pill.left() + 26 + label_width + 10, pill.top(), width, height),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+    def _draw_placeholder(self, painter):
+
+        rect = QRectF(self.rect())
+        gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        gradient.setColorAt(0, QColor("#2c2420"))
+        gradient.setColorAt(1, QColor("#120f0d"))
+        painter.fillRect(rect, gradient)
+
+        if self._backdrop is not None and not self._backdrop.isNull():
+            # fit the picture, then dim it so the text stays readable
+            size = self._backdrop.size().scaled(
+                self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding
+            )
+            target = QRectF(
+                rect.center().x() - size.width() / 2, rect.center().y() - size.height() / 2,
+                size.width(), size.height(),
+            )
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(target, self._backdrop)
+            painter.fillRect(rect, QColor(18, 14, 12, 165))
+
+        cx, cy = rect.center().x(), rect.center().y() - 34
+
+        # cube emblem in a soft ring
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(165, 83, 47, 45))
+        painter.drawEllipse(QPointF(cx, cy), 46, 46)
+        painter.setBrush(QColor(165, 83, 47, 70))
+        painter.drawEllipse(QPointF(cx, cy), 33, 33)
+
+        pen = QPen(QColor("#e9b897"), 2.2)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        k = 0.85
+        hexagon = [(0, -16), (14, -8), (14, 8), (0, 16), (-14, 8), (-14, -8)]
+        points = [QPointF(cx + x * k, cy + y * k) for x, y in hexagon]
+        for i in range(6):
+            painter.drawLine(points[i], points[(i + 1) % 6])
+        middle = QPointF(cx, cy)
+        painter.drawLine(points[5], middle)
+        painter.drawLine(points[1], middle)
+        painter.drawLine(middle, points[3])
+
+        title, _, detail = self.placeholder.partition("\n")
+
+        font = QFont(self.font())
+        font.setPointSizeF(font.pointSizeF() + 3)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#f1e7dc"))
+        painter.drawText(QRectF(rect.left() + 20, cy + 58, rect.width() - 40, 30),
+                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, title)
+
+        font.setBold(False)
+        font.setPointSizeF(font.pointSizeF() - 3)
+        painter.setFont(font)
+        painter.setPen(QColor("#a39584"))
+        painter.drawText(QRectF(rect.left() + 40, cy + 90, rect.width() - 80, 80),
+                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                         detail)
+
+    def _draw_controls_hint(self, painter):
+
+        if self.width() < 520:
+            return
+
+        font = QFont(self.font())
+        font.setPointSizeF(max(font.pointSizeF() - 1, 7))
+        painter.setFont(font)
+
+        metrics = painter.fontMetrics()
+        width = metrics.horizontalAdvance(CONTROLS_HINT) + 24
+        height = metrics.height() + 12
+        pill = QRectF(14, self.height() - height - 14, width, height)
+
+        light = self.renderer is not None and self.renderer.background[0] > 0.5
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 170) if light else QColor(20, 16, 14, 150))
+        painter.drawRoundedRect(pill, height / 2, height / 2)
+        painter.setPen(QColor("#4a3f36") if light else QColor("#d8cdbf"))
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, CONTROLS_HINT)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._update_mask()
         self._interaction()
 
     # =========================

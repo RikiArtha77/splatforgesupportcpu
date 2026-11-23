@@ -13,7 +13,7 @@ import torch
 from torch import nn
 import numpy as np
 from utils.graphics_utils import getWorld2View2, getProjectionMatrix
-from utils.general_utils import PILtoTorch
+from utils.general_utils import PILtoTorchU8
 from utils.compute_device import DEVICE
 import cv2
 
@@ -40,28 +40,35 @@ class Camera(nn.Module):
             print(f"[Warning] Custom device {data_device} failed, fallback to default cuda device" )
             self.data_device = torch.device("cuda")
 
-        resized_image_rgb = PILtoTorch(image, resolution)
-        gt_image = resized_image_rgb[:3, ...]
+        # SplatForge3D: the ground truth is kept as uint8 (4x less memory than
+        # float32) and converted per iteration. With float32 images + a
+        # full-size alpha mask of ones, ~200 frames filled a 6 GB card and
+        # Windows paged VRAM to system RAM, making training 30-50x slower.
+        image_u8 = PILtoTorchU8(image, resolution)
+        self._image_u8 = image_u8[:3, ...].contiguous().to(self.data_device)
+        if self.data_device.type == "cpu" and torch.cuda.is_available() and DEVICE != "cpu":
+            self._image_u8 = self._image_u8.pin_memory()
+
+        # None = every pixel counts, no per-iteration multiply needed
         self.alpha_mask = None
-        if resized_image_rgb.shape[0] == 4:
-            self.alpha_mask = resized_image_rgb[3:4, ...].to(self.data_device)
-        else: 
-            self.alpha_mask = torch.ones_like(resized_image_rgb[0:1, ...].to(self.data_device))
+        if image_u8.shape[0] == 4:
+            self.alpha_mask = (image_u8[3:4, ...].float() / 255.0).to(self.data_device)
 
         if train_test_exp and is_test_view:
+            if self.alpha_mask is None:
+                self.alpha_mask = torch.ones((1, *image_u8.shape[1:]), device=self.data_device)
             if is_test_dataset:
                 self.alpha_mask[..., :self.alpha_mask.shape[-1] // 2] = 0
             else:
                 self.alpha_mask[..., self.alpha_mask.shape[-1] // 2:] = 0
 
-        self.original_image = gt_image.clamp(0.0, 1.0).to(self.data_device)
-        self.image_width = self.original_image.shape[2]
-        self.image_height = self.original_image.shape[1]
+        self.image_width = self._image_u8.shape[2]
+        self.image_height = self._image_u8.shape[1]
 
         self.invdepthmap = None
         self.depth_reliable = False
         if invdepthmap is not None:
-            self.depth_mask = torch.ones_like(self.alpha_mask)
+            self.depth_mask = torch.ones((1, self.image_height, self.image_width), device=self.data_device)
             self.invdepthmap = cv2.resize(invdepthmap, resolution)
             self.invdepthmap[self.invdepthmap < 0] = 0
             self.depth_reliable = True
@@ -88,7 +95,12 @@ class Camera(nn.Module):
         self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).to(DEVICE)
         self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
         self.camera_center = self.world_view_transform.inverse()[3, :3]
-        
+
+    @property
+    def original_image(self):
+        """Float image in [0, 1] on the training device (CHW)."""
+        return self._image_u8.to(DEVICE, non_blocking=True).float().div_(255.0)
+
 class MiniCam:
     def __init__(self, width, height, fovy, fovx, znear, zfar, world_view_transform, full_proj_transform):
         self.image_width = width

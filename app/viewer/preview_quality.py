@@ -5,8 +5,7 @@ between sessions. All the numbers to tune are in QUALITIES below.
 
 from typing import NamedTuple, Optional
 
-from PyQt6.QtCore import QObject, QPointF, QSettings, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PyQt6.QtCore import QObject, QSettings, Qt, pyqtSignal
 from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QWidget
 
 from core.config import APP_NAME
@@ -98,25 +97,6 @@ def preview_quality_setting():
     return _setting
 
 
-class _ArrowComboBox(QComboBox):
-    """For pages whose style sheet takes away the native drop-down arrow."""
-
-    def __init__(self, arrow_color):
-        super().__init__()
-        self._arrow_color = QColor(arrow_color)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-
-        x, y = self.width() - 16, self.height() / 2
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(self._arrow_color, 1.6))
-        painter.drawPolyline(QPolygonF([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)]))
-        painter.end()
-
-
 class PreviewQualitySelector(QWidget):
     """Label + drop-down; every selector in the app shows the same choice."""
 
@@ -125,7 +105,12 @@ class PreviewQualitySelector(QWidget):
 
         setting = preview_quality_setting()
 
-        self.combo = _ArrowComboBox(arrow_color) if arrow_color else QComboBox()
+        if arrow_color:
+            # pages whose style sheet takes away the native drop-down arrow
+            from app.widgets import ArrowComboBox
+            self.combo = ArrowComboBox(arrow_color)
+        else:
+            self.combo = QComboBox()
         for index, quality in enumerate(QUALITIES.values()):
             self.combo.addItem(quality.label, quality.key)
             self.combo.setItemData(index, quality.tooltip, Qt.ItemDataRole.ToolTipRole)
@@ -137,7 +122,8 @@ class PreviewQualitySelector(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        layout.addWidget(QLabel("Kualitas preview"))
+        self.label = QLabel("Kualitas preview")
+        layout.addWidget(self.label)
         layout.addWidget(self.combo)
 
     def _show(self, quality):

@@ -6,6 +6,43 @@ from pathlib import Path
 from core.config import PROJECTS_DIR
 
 
+FOLDER_NAME_MAX = 60
+
+# Nama yang ditolak Windows sebagai nama folder.
+RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)}
+
+
+def sanitize_folder_name(name):
+    """
+    Ubah nama dari pengguna menjadi nama folder yang aman: spasi dan karakter
+    selain huruf, angka, "-" dan "_" menjadi "_". Kembalikan "" kalau
+    tidak ada yang tersisa.
+    """
+    name = re.sub(r"\s+", "_", (name or "").strip())
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", name)
+    name = re.sub(r"_{2,}", "_", name).strip("_-")[:FOLDER_NAME_MAX]
+
+    if name.upper() in RESERVED_NAMES:
+        name += "_"
+
+    return name
+
+
+def unique_project_dir(name):
+    """
+    PROJECTS_DIR/<name>, atau <name>_2, <name>_3, ... kalau folder itu sudah
+    berisi hasil lain. Hasil lama tidak pernah ditimpa.
+    """
+    candidate = PROJECTS_DIR / name
+    number = 2
+
+    while candidate.exists() and any(candidate.iterdir()):
+        candidate = PROJECTS_DIR / f"{name}_{number}"
+        number += 1
+
+    return candidate
+
+
 @dataclass
 class Project:
     """
@@ -58,12 +95,20 @@ class Project:
         return self.root / "pipeline.log"
 
     @classmethod
-    def create(cls, video_path):
+    def create(cls, video_path, folder_name=None):
+        """
+        folder_name: nama folder pilihan pengguna. Kosong berarti otomatis
+        <nama video>_<tanggal>_<jam>.
+        """
 
-        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(video_path).stem).strip("_")
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        name = sanitize_folder_name(folder_name)
 
-        project = cls(PROJECTS_DIR / f"{stem or 'video'}_{stamp}")
+        if name:
+            project = cls(unique_project_dir(name))
+        else:
+            stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(video_path).stem).strip("_")
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            project = cls(PROJECTS_DIR / f"{stem or 'video'}_{stamp}")
 
         for folder in [
             project.input_dir,

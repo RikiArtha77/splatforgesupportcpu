@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from app import theme
 from app.workers.update_worker import UpdateDownloadWorker
 from core.config import UPDATE_RELEASES_PAGE
 from core.version import APP_VERSION
@@ -39,10 +40,14 @@ class UpdateDialog(QDialog):
         self.in_app = can_self_install() and info.patch_applies_to(APP_VERSION)
 
         self.setWindowTitle("Pembaruan Tersedia")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(500)
+        self.setStyleSheet(theme.DIALOG_STYLE)
 
-        title = QLabel(f"SplatForge3D {info.version} tersedia")
-        title.setStyleSheet("font-size: 17px; font-weight: bold;")
+        caption = QLabel("PEMBARUAN TERSEDIA")
+        caption.setObjectName("dialogCaption")
+
+        title = QLabel(f"SplatForge3D {info.version}")
+        title.setObjectName("dialogTitle")
 
         detail = f"Versi Anda saat ini: {APP_VERSION}"
         if info.published:
@@ -50,7 +55,11 @@ class UpdateDialog(QDialog):
         detail += "\n" + self._size_text()
 
         details = QLabel(detail)
+        details.setObjectName("dialogDetail")
         details.setWordWrap(True)
+
+        notes_caption = QLabel("YANG BARU")
+        notes_caption.setObjectName("dialogCaption")
 
         notes = QPlainTextEdit(info.notes or "Tidak ada catatan rilis.")
         notes.setReadOnly(True)
@@ -70,9 +79,11 @@ class UpdateDialog(QDialog):
         self.update_button.clicked.connect(self._start)
 
         self.later_button = QPushButton("Nanti")
+        self.later_button.setObjectName("flat")
         self.later_button.clicked.connect(self.reject)
 
         self.skip_button = QPushButton("Lewati Versi Ini")
+        self.skip_button.setObjectName("flat")
         self.skip_button.clicked.connect(self._skip)
 
         self.cancel_button = QPushButton("Batalkan Unduhan")
@@ -87,10 +98,15 @@ class UpdateDialog(QDialog):
         buttons.addWidget(self.update_button)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(8)
+        layout.addWidget(caption)
         layout.addWidget(title)
         layout.addWidget(details)
-        layout.addWidget(QLabel("Yang baru:"))
+        layout.addSpacing(8)
+        layout.addWidget(notes_caption)
         layout.addWidget(notes)
+        layout.addSpacing(6)
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
         layout.addLayout(buttons)

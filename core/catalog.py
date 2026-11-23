@@ -6,9 +6,12 @@ perlu menyentuh kode tampilan. File pendukung dicari berdasarkan `id` arca:
 
   catalog/covers/<id>.jpg                                 foto sampul (opsional)
   catalog/models/<id>/cameras.json                        sudut pandang awal
-  catalog/models/<id>/point_cloud/iteration_N/point_cloud.ply   model 3D
+  catalog/models/<id>/point_cloud/iteration_N/object.ply        model 3D objek saja
+  catalog/models/<id>/point_cloud/iteration_N/point_cloud.ply   model 3D scene penuh
 
 Isi folder models/<id>/ cukup disalin dari folder output/ hasil pipeline.
+Bila object.ply ada (opsi "Objek utama saja"), itu yang ditampilkan.
+Panduan lengkap: bagian 10 di docs/Dokumentasi_Kode_SplatForge3D.docx
 """
 
 import json
@@ -19,6 +22,8 @@ from core import config
 
 
 COVER_EXTENSIONS = (".jpg", ".jpeg", ".png")
+# Urutan pilihan model di satu folder iterasi: objek saja dulu, lalu scene penuh
+MODEL_FILES = ("object.ply", "point_cloud.ply")
 REQUIRED_FIELDS = ("id", "nama", "kerajaan", "tahun", "lokasi", "sejarah")
 
 
@@ -51,13 +56,20 @@ class Arca:
 
 
 def latest_iteration_ply(model_dir):
-    """Cari point_cloud/iteration_N/point_cloud.ply dengan N terbesar."""
+    """
+    Model di point_cloud/iteration_N/ dengan N terbesar: object.ply bila ada,
+    selain itu point_cloud.ply.
+    """
     candidates = []
 
-    for ply in Path(model_dir).glob("point_cloud/iteration_*/point_cloud.ply"):
-        suffix = ply.parent.name.rsplit("_", 1)[-1]
-        if suffix.isdigit():
-            candidates.append((int(suffix), ply))
+    for folder in Path(model_dir).glob("point_cloud/iteration_*"):
+        suffix = folder.name.rsplit("_", 1)[-1]
+        if not suffix.isdigit():
+            continue
+        for name in MODEL_FILES:
+            if (folder / name).is_file():
+                candidates.append((int(suffix), folder / name))
+                break
 
     return max(candidates)[1] if candidates else None
 

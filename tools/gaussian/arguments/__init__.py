@@ -99,6 +99,7 @@ class OptimizationParams(ParamGroup):
         self.random_background = False
         self.optimizer_type = "default"
         self.max_gaussians = 0 # 0 = no limit
+        self.sh_increase_interval = 1000 # iterations between SH degree steps
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

@@ -2,7 +2,9 @@ import re
 import shutil
 import struct
 
+from core import progress
 from core.config import COLMAP_PATH
+from core.live_preview import SparseSnapshotWatcher, preview_dir, snapshot_frequency
 from services.process import PipelineError, PipelineCancelled
 
 
@@ -22,7 +24,10 @@ class ColmapService:
     def __init__(self, runner):
         self.runner = runner
 
-    def run_colmap(self, project, num_frames, report, mode):
+    def run_colmap(self, project, num_frames, report, mode, plan=None):
+
+        if plan is None:
+            plan = progress.stage_plan(mode, mode.default_iterations)
 
         if not COLMAP_PATH.exists():
             raise PipelineError(f"COLMAP not found: {COLMAP_PATH}")
@@ -30,7 +35,7 @@ class ColmapService:
         # =========================
         # 1. FEATURE EXTRACTOR
         # =========================
-        report.stage("COLMAP: extracting features", 10, 20)
+        report.stage("COLMAP: extracting features", plan[progress.FEATURES])
 
         feature_command = [
             COLMAP_PATH,
@@ -57,7 +62,7 @@ class ColmapService:
         # =========================
         # 2. MATCHER
         # =========================
-        report.stage("COLMAP: matching features", 20, 35)
+        report.stage("COLMAP: matching features", plan[progress.MATCHING])
 
         if num_frames <= EXHAUSTIVE_MATCH_LIMIT:
             matcher_command = [
@@ -87,7 +92,7 @@ class ColmapService:
         # =========================
         # 3. MAPPER
         # =========================
-        report.stage("COLMAP: reconstructing cameras", 35, 50)
+        report.stage("COLMAP: reconstructing cameras", plan[progress.MAPPER])
 
         mapper_command = [
             COLMAP_PATH,
@@ -96,11 +101,28 @@ class ColmapService:
             "--image_path", project.input_dir,
             "--output_path", project.distorted_sparse_dir,
             "--Mapper.ba_global_function_tolerance", "0.000001",
+            # global bundle adjustment after every +20% frames/points instead
+            # of +10%: about half as many full BAs, the final BA still refines
+            # everything, so accuracy is practically unchanged
+            "--Mapper.ba_global_frames_ratio", "1.2",
+            "--Mapper.ba_global_points_ratio", "1.2",
         ]
+
+        watcher = None
+        if report.live_preview:
+            # the mapper writes the reconstruction so far every few cameras
+            folder = preview_dir(project)
+            watcher = SparseSnapshotWatcher(folder / "colmap_snapshots", folder)
+            mapper_command += [
+                "--Mapper.snapshot_path", watcher.snapshot_dir,
+                "--Mapper.snapshot_frames_freq", str(snapshot_frequency(num_frames)),
+            ]
 
         registered = 0
         for line in self.runner.run(mapper_command, "COLMAP mapper"):
             report.log(line)
+            if watcher:
+                report.preview(watcher.poll())
             match = re.search(r"Registering image #\d+ \((?:num_reg_\w+=)?(\d+)\)", line)
             if match:
                 registered = int(match.group(1))
@@ -124,6 +146,13 @@ class ColmapService:
             f"{registered}/{num_frames} frames registered"
         )
 
+        if watcher:
+            # the final model has every camera, the last snapshot may not
+            try:
+                report.preview(watcher.convert(model_dir))
+            except Exception as e:
+                report.log(f"[WARNING] Live preview of the COLMAP model failed: {e}")
+
         if registered < num_frames * 0.5:
             report.log(
                 "[WARNING] Less than half of the frames were registered, "
@@ -133,7 +162,7 @@ class ColmapService:
         # =========================
         # 4. UNDISTORT
         # =========================
-        report.stage("COLMAP: undistorting images", 50, 55)
+        report.stage("COLMAP: undistorting images", plan[progress.UNDISTORT])
 
         undistort_command = [
             COLMAP_PATH,

@@ -39,16 +39,24 @@ datas.append((str(CATALOG / "arca.json"), "catalog"))
 for cover in (CATALOG / "covers").glob("*"):
     datas.append((str(cover), "catalog/covers"))
 
-# Tiap model cukup dibawa iterasi tertinggi dan cameras.json-nya.
+# Tiap model cukup dibawa iterasi tertinggi dan cameras.json-nya. Dari
+# iterasi itu hanya satu file: object.ply (objek saja) bila ada, karena itu
+# yang ditampilkan core/catalog.py, selain itu point_cloud.ply.
 for model in (CATALOG / "models").glob("*"):
-    plys = sorted(
-        model.glob("point_cloud/iteration_*/point_cloud.ply"),
-        key=lambda ply: int(ply.parent.name.rsplit("_", 1)[-1]),
-    )
+    plys = []
+    for folder in model.glob("point_cloud/iteration_*"):
+        suffix = folder.name.rsplit("_", 1)[-1]
+        if not suffix.isdigit():
+            continue
+        for name in ("object.ply", "point_cloud.ply"):
+            if (folder / name).is_file():
+                plys.append((int(suffix), folder / name))
+                break
     if not plys:
         continue
+    ply = max(plys)[1]
     target = f"catalog/models/{model.name}"
-    datas.append((str(plys[-1]), f"{target}/point_cloud/{plys[-1].parent.name}"))
+    datas.append((str(ply), f"{target}/point_cloud/{ply.parent.name}"))
     if (model / "cameras.json").exists():
         datas.append((str(model / "cameras.json"), target))
 

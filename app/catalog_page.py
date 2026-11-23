@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from app import theme
 from app.viewer.preview_quality import PreviewQualitySelector
 from app.viewer.splat_viewer import SplatViewer
 from core.catalog import CatalogError, load_catalog
@@ -318,7 +319,7 @@ class CatalogPage(QWidget):
 
         self.setObjectName("catalogSurface")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(STYLE + theme.SCROLLBAR_STYLE)
 
         self.stack = QStackedWidget()
         self.grid_view = self._build_grid()
