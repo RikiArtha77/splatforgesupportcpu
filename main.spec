@@ -37,7 +37,8 @@ CATALOG = ROOT / "catalog"
 datas.append((str(CATALOG / "arca.json"), "catalog"))
 
 for cover in (CATALOG / "covers").glob("*"):
-    datas.append((str(cover), "catalog/covers"))
+    if cover.suffix.lower() in (".jpg", ".jpeg", ".png"):
+        datas.append((str(cover), "catalog/covers"))
 
 # Tiap model cukup dibawa iterasi tertinggi dan cameras.json-nya. Dari
 # iterasi itu hanya satu file: object.ply (objek saja) bila ada, karena itu
