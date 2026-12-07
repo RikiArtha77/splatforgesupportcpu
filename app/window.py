@@ -437,6 +437,14 @@ class MainWindow(QWidget):
         self.open_folder_button = make_button("Folder Hasil", "secondary", "folder", handler=self.open_result_folder)
         self.open_folder_button.setEnabled(False)
 
+        self.save_collection_button = make_button("Simpan ke Koleksi", "secondary", "upload",
+                                                  handler=self.save_to_collection)
+        self.save_collection_button.setEnabled(False)
+        self.save_collection_button.setToolTip(
+            "Salin model yang sedang ditampilkan ke Katalog › Koleksi Saya, "
+            "agar bisa dibuka lagi kapan saja tanpa mencari foldernya."
+        )
+
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(10)
@@ -445,6 +453,7 @@ class MainWindow(QWidget):
         layout.addWidget(self.object_view_button)
         layout.addWidget(self.open_ply_button)
         layout.addWidget(self.open_folder_button)
+        layout.addWidget(self.save_collection_button)
         return bar
 
     def _build_preview_area(self):
@@ -532,6 +541,7 @@ class MainWindow(QWidget):
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
+        self.nav_buttons = {}
 
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(18, 10, 18, 10)
@@ -543,7 +553,7 @@ class MainWindow(QWidget):
 
         for text, icon, page in [
             ("Rekonstruksi 3D", "cube", self.pipeline_page),
-            ("Katalog Arca", "scene", self.catalog_page),
+            ("Katalog", "scene", self.catalog_page),
         ]:
             button = QPushButton(text)
             button.setObjectName("navTab")
@@ -554,6 +564,7 @@ class MainWindow(QWidget):
             button.setChecked(page is self.pipeline_page)
             button.clicked.connect(lambda _, target=page: self.pages.setCurrentWidget(target))
             self.nav_group.addButton(button)
+            self.nav_buttons[page] = button
             layout.addWidget(button)
 
         layout.addStretch()
@@ -888,7 +899,10 @@ class MainWindow(QWidget):
         self.logs.appendPlainText("Pipeline Finished")
 
         self.show_result(ply_path)
-        self.status_label.setText("Selesai! Hasil ditampilkan di Preview 3D.")
+        self.status_label.setText(
+            "Selesai! Hasil ditampilkan di Preview 3D. Tekan \"Simpan ke Koleksi\" "
+            "agar mudah dibuka lagi dari Katalog."
+        )
 
     # ====================================
     # RESULT / PREVIEW
@@ -930,6 +944,8 @@ class MainWindow(QWidget):
         return any(w is not None and w.isRunning() for w in (self.worker, self.isolation))
 
     def update_object_button(self):
+
+        self.save_collection_button.setEnabled(self.current_ply is not None)
 
         if self.current_ply is None or self.busy():
             self.object_view_button.setEnabled(False)
@@ -990,6 +1006,33 @@ class MainWindow(QWidget):
 
         self.show_result(object_ply)
         self.status_label.setText("Objek utama berhasil dipisahkan.")
+
+    # ====================================
+    # KOLEKSI SAYA
+    # ====================================
+    def save_to_collection(self):
+
+        if self.current_ply is None:
+            return
+
+        item = self.catalog_page.add_model(str(self.current_ply))
+        if item is None:
+            return
+
+        self.status_label.setText(f"Tersimpan di Koleksi Saya: {item.nama}")
+        answer = QMessageBox.question(
+            self,
+            "Koleksi Saya",
+            f"\"{item.nama}\" sudah ada di Koleksi Saya dan bisa dibuka kapan saja "
+            "dari halaman Katalog.\n\nBuka Koleksi Saya sekarang?",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.show_page(self.catalog_page)
+
+    def show_page(self, page):
+
+        self.nav_buttons[page].setChecked(True)
+        self.pages.setCurrentWidget(page)
 
     def open_ply(self):
 

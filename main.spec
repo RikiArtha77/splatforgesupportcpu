@@ -6,6 +6,7 @@
 # Both share one _internal/ folder (torch, CUDA kernels, Qt, tools).
 # Build with:  python build.py
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -31,14 +32,32 @@ for name in ["train.py", "LICENSE.md"]:
     datas.append((str(GAUSSIAN / name), "tools/gaussian"))
 
 # =========================
-# KATALOG ARCA
+# KATALOG ARCA (resmi, hanya developer)
 # =========================
+# Setiap file katalog yang dibundel dicatat sidik jarinya di modul
+# catalog_seal yang ikut terkompilasi ke dalam exe. core/catalog.py menolak
+# file yang tidak cocok, jadi isi katalog resmi hanya bisa diubah dengan
+# membangun rilis baru dari folder catalog/ ini.
 CATALOG = ROOT / "catalog"
-datas.append((str(CATALOG / "arca.json"), "catalog"))
+SEAL_DIR = ROOT / "build" / "catalog_seal"
+sealed = {}
+
+
+def add_catalog_file(source, target_dir):
+    digest = hashlib.sha256()
+    with open(source, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            digest.update(chunk)
+    datas.append((str(source), target_dir))
+    relative = f"{target_dir}/{source.name}".split("/", 1)[1]   # tanpa "catalog/"
+    sealed[relative] = (digest.hexdigest(), source.stat().st_size)
+
+
+add_catalog_file(CATALOG / "arca.json", "catalog")
 
 for cover in (CATALOG / "covers").glob("*"):
     if cover.suffix.lower() in (".jpg", ".jpeg", ".png"):
-        datas.append((str(cover), "catalog/covers"))
+        add_catalog_file(cover, "catalog/covers")
 
 # Tiap model cukup dibawa iterasi tertinggi dan cameras.json-nya. Dari
 # iterasi itu hanya satu file: object.ply (objek saja) bila ada, karena itu
@@ -57,9 +76,16 @@ for model in (CATALOG / "models").glob("*"):
         continue
     ply = max(plys)[1]
     target = f"catalog/models/{model.name}"
-    datas.append((str(ply), f"{target}/point_cloud/{ply.parent.name}"))
+    add_catalog_file(ply, f"{target}/point_cloud/{ply.parent.name}")
+    if ply.name == "object.ply" and (ply.parent / "object.json").exists():
+        add_catalog_file(ply.parent / "object.json", f"{target}/point_cloud/{ply.parent.name}")
     if (model / "cameras.json").exists():
-        datas.append((str(model / "cameras.json"), target))
+        add_catalog_file(model / "cameras.json", target)
+
+SEAL_DIR.mkdir(parents=True, exist_ok=True)
+with open(SEAL_DIR / "catalog_seal.py", "w", encoding="utf-8") as f:
+    f.write('"""Dibuat main.spec saat build. Jangan diubah."""\n\n')
+    f.write(f"FILES = {sealed!r}\n")
 
 excludes = [
     "tensorboard",
@@ -77,9 +103,10 @@ excludes = [
 # =========================
 gui = Analysis(
     [str(ROOT / "app" / "main.py")],
-    pathex=[str(ROOT)],
+    pathex=[str(ROOT), str(SEAL_DIR)],
     datas=datas,
     hiddenimports=[
+        "catalog_seal",
         "app.viewer.splat_renderer",
         "diff_gaussian_rasterization",
         "diff_gaussian_rasterization._C",

@@ -1,6 +1,22 @@
-# Folder Katalog Arca
+# Folder Katalog Arca (resmi)
 
-Tempat menaruh file hasil pipeline agar tampil di halaman Katalog aplikasi.
+Tempat menaruh file hasil pipeline agar tampil di tab **Arca Nusantara** pada
+halaman Katalog aplikasi.
+
+> **Hanya developer yang dapat mengubah katalog ini.** Aplikasi tidak punya
+> tombol ubah/hapus untuk arca resmi. Saat build, `main.spec` mencatat
+> sidik jari (SHA-256 + ukuran) setiap file katalog ke modul `catalog_seal`
+> yang ikut terkompilasi di dalam exe. Aplikasi terpasang menolak file yang
+> diubah atau ditambahkan setelah build: `arca.json` yang diubah memunculkan
+> pesan "Katalog arca resmi telah diubah di luar aplikasi", sampul/model
+> yang tidak cocok tidak ditampilkan. Untuk mengubah katalog: edit folder ini
+> di source, lalu buat rilis baru dengan `python build.py`.
+>
+> Saat dijalankan dari source (`run.bat`), segel tidak ada sehingga folder
+> ini bebas diubah. Halaman Katalog menandainya dengan "Mode developer".
+
+Model milik pengguna **tidak** disimpan di sini, melainkan di tab
+**Koleksi Saya** (`<workspace>/koleksi/`, lihat `core/user_catalog.py`).
 Nama folder/file **harus sama dengan `id`** arca di `arca.json`.
 
 ```

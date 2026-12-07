@@ -36,8 +36,13 @@ TOOLS_DIR = BASE_DIR / "tools"
 WORKSPACE_DIR = workspace_path()
 PROJECTS_DIR = WORKSPACE_DIR / "projects"
 
-# Data katalog arca (arca.json, covers/, models/). Ikut terbundel di dalam exe.
+# Data katalog arca resmi (arca.json, covers/, models/). Ikut terbundel di
+# dalam exe dan hanya diubah developer, lihat catalog/README.md.
 CATALOG_DIR = BASE_DIR / "catalog"
+
+# Koleksi Saya: model 3D yang ditambahkan pengguna sendiri. Terpisah dari
+# katalog resmi dan selalu di lokasi yang bisa ditulis.
+USER_CATALOG_DIR = WORKSPACE_DIR / "koleksi"
 
 # =========================
 # UPDATE
